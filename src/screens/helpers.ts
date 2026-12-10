@@ -79,6 +79,20 @@ export function showApiError(err: unknown, fallback: string): void {
 }
 
 /**
+ * 2단계에서 검증을 거친 주소.
+ *
+ * - 사용자가 주소 찾기로 직접 고른 행(`수정됨`)은 그 주소
+ * - 그 밖에는 카카오가 찾은 위치의 주소(표의 "찾은 위치의 주소" 열). 역지오코딩이
+ *   비었으면 주소 검색이 돌려준 주소
+ * - 좌표를 못 찾은 행(`위치없음`)은 검증된 주소가 없어 빈 문자열
+ */
+export function verifiedAddress(node: Node): string {
+  if (node.verdict === '위치없음') return '';
+  if (node.verdict === '수정됨') return node.address;
+  return node.reverseAddr || node.kakaoAddr;
+}
+
+/**
  * from → to로 옮긴 새 배열.
  * 범위를 벗어나거나 제자리(from === to)면 원본을 그대로 돌려준다.
  */

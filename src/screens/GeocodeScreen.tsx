@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight } from 'lucide-react';
+import { ArrowRight, Download, MapPin } from 'lucide-react';
 
 import {
   KakaoAuthError,
@@ -12,6 +12,8 @@ import {
 import { verifyAddress } from '../core';
 import { DataTable, PostcodeModal, ProgressBar, VerdictBadge } from '../components';
 import type { Column } from '../components';
+import { buildCoordXlsx, coordFileName, downloadBlob } from '../io';
+import type { CoordRecord } from '../io';
 import { kakaoHeaders, useSessionStore } from '../store/session';
 import { showError } from '../store/toast';
 import { useVolatileStore } from '../store/volatile';
@@ -23,6 +25,7 @@ import {
   seedsFromRows,
   showApiError,
   verdictCounts,
+  verifiedAddress,
 } from './helpers';
 
 /** 동시 호출 수 — 데스크톱판 `ThreadPoolExecutor(max_workers=3)`와 같다. */
@@ -39,6 +42,7 @@ const RESTART_CONFIRM_THRESHOLD = 50;
 export function GeocodeScreen() {
   const rows = useSessionStore((s) => s.rows);
   const addressColumn = useSessionStore((s) => s.addressColumn);
+  const fileName = useSessionStore((s) => s.fileName);
   const nodes = useSessionStore((s) => s.nodes);
   const clusterOrder = useSessionStore((s) => s.clusterOrder);
   const finalOrder = useSessionStore((s) => s.finalOrder);
@@ -56,6 +60,26 @@ export function GeocodeScreen() {
   // 수정 중인 노드 id. 왕복이 두 번이라 표시가 없으면 같은 행을 두 번 누르게 된다.
   const [fixingId, setFixingId] = useState<number | null>(null);
   const [acknowledged, setAcknowledged] = useState(false);
+  /*
+   * 검증된 주소로 다시 받은 좌표. 노드 id → 좌표표 한 줄.
+   * `source`는 이 좌표를 받을 때의 nodes 배열이다 — 그 뒤 주소를 고치면 nodes가
+   * 새 배열이 되므로, 같은 배열일 때만 유효한 것으로 본다(고친 행의 좌표가 낡지 않게).
+   */
+  const [verified, setVerified] = useState<{
+    source: Node[];
+    byId: Map<number, CoordRecord>;
+  } | null>(null);
+  const coordsFresh = verified !== null && verified.source === nodes;
+  const coordById = coordsFresh ? verified.byId : null;
+  // 좌표를 받는 중이면 진행 수, 아니면 null.
+  const [coordProgress, setCoordProgress] = useState<{ done: number; total: number } | null>(
+    null,
+  );
+  const coordControllerRef = useRef<AbortController | null>(null);
+  // 표를 검증용(입력 주소·찾은 주소·판정) 대신 이름·검증된 주소·위도·경도로 보여 준다.
+  const [coordView, setCoordView] = useState(false);
+  const showCoords = coordView && coordById !== null;
+  const [exporting, setExporting] = useState(false);
   // 중단하면 노드가 비어 있어 실행 effect가 다시 돌지 않는다. 이 값을 올려 재실행한다.
   const [attempt, setAttempt] = useState(0);
   /*
@@ -111,6 +135,9 @@ export function GeocodeScreen() {
         : `'${VERDICT_LABEL[activeFilter]}'에 해당하는 행이 없습니다`;
 
   const abort = useCallback(() => controllerRef.current?.abort(), []);
+
+  // 좌표를 받다가 화면을 떠나면 남은 요청을 보내지 않는다.
+  useEffect(() => () => coordControllerRef.current?.abort(), []);
 
   // 세션을 이어받아 이미 노드가 있으면 다시 돌리지 않는다.
   // StrictMode 이중 마운트에서는 정리 함수가 첫 실행을 중단시키고 두 번째가 다시 시작한다.
@@ -296,6 +323,112 @@ export function GeocodeScreen() {
     setAttempt((n) => n + 1);
   };
 
+  /**
+   * 검증된 주소({@link verifiedAddress})를 카카오 주소 검색에 다시 넣어 위도·경도를 받는다.
+   * 주소 못 찾음 행은 검증된 주소가 없어 호출하지 않고 빈 좌표로 둔다.
+   */
+  const fetchVerifiedCoords = async () => {
+    const source = nodes;
+    const targets = source.filter((n) => verifiedAddress(n) !== '');
+    if (targets.length === 0) {
+      showError('검증된 주소가 없어 좌표를 받을 행이 없습니다.');
+      return;
+    }
+    if (
+      targets.length > RESTART_CONFIRM_THRESHOLD &&
+      !window.confirm(
+        `검증된 주소 ${targets.length}건의 위도·경도를 받습니다. API를 약 ${targets.length}회 호출합니다. 계속할까요?`,
+      )
+    ) {
+      return;
+    }
+
+    coordControllerRef.current?.abort();
+    const controller = new AbortController();
+    coordControllerRef.current = controller;
+    const signal = controller.signal;
+    const headers = kakaoHeaders();
+    setCoordProgress({ done: 0, total: targets.length });
+    try {
+      const found = await runPool(
+        targets.map((n) => () => geocode(verifiedAddress(n), headers, { signal })),
+        CONCURRENCY,
+        {
+          signal,
+          onProgress: (done, total) => setCoordProgress({ done, total }),
+        },
+      );
+      const foundById = new Map(targets.map((n, i) => [n.id, found[i]]));
+      const byId = new Map<number, CoordRecord>(
+        source.map((n) => {
+          const hit = foundById.get(n.id) ?? null;
+          return [
+            n.id,
+            {
+              name: n.name,
+              address: verifiedAddress(n),
+              lat: hit ? hit.lat : null,
+              lon: hit ? hit.lon : null,
+            },
+          ];
+        }),
+      );
+      setVerified({ source, byId });
+      setCoordView(true);
+      const missed = targets.length - found.filter(Boolean).length;
+      if (missed > 0) showError(`검증된 주소 ${missed}건은 좌표를 받지 못했습니다.`);
+    } catch (err) {
+      if (signal.aborted || isPoolAborted(err)) return;
+      showApiError(err, '위도·경도를 받지 못했습니다.');
+      if (err instanceof KakaoAuthError) {
+        clearRestKey();
+        setStep(1);
+      }
+    } finally {
+      if (coordControllerRef.current === controller) {
+        coordControllerRef.current = null;
+        setCoordProgress(null);
+      }
+    }
+  };
+
+  const downloadCoords = async () => {
+    if (!coordById) return;
+    setExporting(true);
+    try {
+      const records = nodes.map((n) => coordById.get(n.id)).filter((r) => r !== undefined);
+      downloadBlob(await buildCoordXlsx(records), coordFileName(fileName));
+    } catch (err) {
+      showError(err instanceof Error ? err.message : '좌표 파일을 만들지 못했습니다.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const formatCoord = (v: number | null) => (v == null ? '—' : v.toFixed(7));
+
+  const coordColumns: Column<Node>[] = [
+    { key: 'idx', header: '#', width: 44, className: 'ro-td--idx', cell: (n) => n.id + 1 },
+    { key: 'name', header: '이름', width: 80, className: 'ro-td--name', cell: (n) => n.name },
+    {
+      key: 'addr',
+      header: '주소(검증됨)',
+      cell: (n) => coordById?.get(n.id)?.address || '—',
+    },
+    {
+      key: 'lat',
+      header: '위도',
+      width: 120,
+      cell: (n) => formatCoord(coordById?.get(n.id)?.lat ?? null),
+    },
+    {
+      key: 'lon',
+      header: '경도',
+      width: 120,
+      cell: (n) => formatCoord(coordById?.get(n.id)?.lon ?? null),
+    },
+  ];
+
   const columns: Column<Node>[] = [
     { key: 'idx', header: '#', width: 44, className: 'ro-td--idx', cell: (n) => n.id + 1 },
     { key: 'name', header: '이름', width: 80, className: 'ro-td--name', cell: (n) => n.name },
@@ -396,6 +529,52 @@ export function GeocodeScreen() {
             })}
           </div>
           <div className="ro-row ro-row--center">
+            {coordProgress ? (
+              <button
+                type="button"
+                className="ro-btn ro-btn--sm ro-btn--danger-outline"
+                title="위도·경도 받기를 멈춥니다"
+                onClick={() => coordControllerRef.current?.abort()}
+              >
+                좌표 받는 중 {coordProgress.done}/{coordProgress.total} · 중단
+              </button>
+            ) : coordById ? (
+              <button
+                type="button"
+                className={`ro-btn ro-btn--sm${showCoords ? ' ro-btn--soft' : ''}`}
+                aria-pressed={showCoords}
+                title="표를 이름·검증된 주소·위도·경도로 바꿔 봅니다"
+                onClick={() => setCoordView((on) => !on)}
+              >
+                <MapPin size={16} />
+                {showCoords ? '검증 결과 보기' : '위도·경도 보기'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="ro-btn ro-btn--sm"
+                disabled={!done || fixingId !== null}
+                title="검증된 주소로 카카오에서 위도·경도를 받아 이름·주소·위도·경도 표로 보여 줍니다"
+                onClick={() => void fetchVerifiedCoords()}
+              >
+                <MapPin size={16} />
+                {verified ? '위도·경도 다시 받기' : '검증 주소로 위도·경도 받기'}
+              </button>
+            )}
+            <button
+              type="button"
+              className="ro-btn ro-btn--sm"
+              disabled={!coordById || exporting || coordProgress !== null}
+              title={
+                coordById
+                  ? '이름·주소·위도·경도 네 열을 xlsx로 내려받습니다'
+                  : '먼저 위도·경도를 받으세요'
+              }
+              onClick={() => void downloadCoords()}
+            >
+              <Download size={16} />
+              {exporting ? '만드는 중…' : '좌표 xlsx'}
+            </button>
             {needCount > 0 ? (
               // 한 번 누르면 노란 배경이 세션 내내 사라진다. 다시 켤 수 있어야 한다.
               <button
@@ -422,7 +601,7 @@ export function GeocodeScreen() {
 
       <div className="ro-s2__table">
         <DataTable
-          columns={columns}
+          columns={showCoords ? coordColumns : columns}
           rows={visible}
           rowKey={(n) => n.id}
           rowClassName={(n) => {

@@ -4,9 +4,11 @@ import * as XLSX from 'xlsx';
 import type { Node, Row } from '../types';
 import {
   ORDER_COLUMN,
+  buildCoordXlsx,
   buildOrderMap,
   buildRecords,
   buildXlsx,
+  coordFileName,
   mapImageFileName,
   outputColumns,
   outputFileName,
@@ -192,5 +194,27 @@ describe('buildXlsx', () => {
     const aoa = await readBack(await buildXlsx(input));
 
     expect(aoa[1][3]).toBe('광주 북구 시험로 22');
+  });
+});
+
+describe('coordFileName', () => {
+  it('확장자를 떼고 _좌표.xlsx를 붙인다', () => {
+    expect(coordFileName('배송목록.csv')).toBe('배송목록_좌표.xlsx');
+    expect(coordFileName('')).toBe('result_좌표.xlsx');
+  });
+});
+
+describe('buildCoordXlsx', () => {
+  it('이름·주소·위도·경도를 숫자 좌표로 싣고, 좌표 없는 행도 빈 칸으로 남긴다', async () => {
+    const nodes = [
+      node(0, 0, { name: '가나다', address: '광주 북구 테스트로 1', lat: 35.1734512, lon: 126.9123456 }),
+      node(1, 1, { name: '라마바', address: '없는 주소', lat: null, lon: null, verdict: '위치없음' }),
+    ];
+    const aoa = await readBack(await buildCoordXlsx(nodes), '좌표');
+    expect(aoa).toEqual([
+      ['이름', '주소', '위도', '경도'],
+      ['가나다', '광주 북구 테스트로 1', 35.1734512, 126.9123456],
+      ['라마바', '없는 주소', null, null],
+    ]);
   });
 });
