@@ -212,6 +212,76 @@ export async function buildXlsx(input: RecordsInput, sheetName = '배송순서')
   ).toBlob();
 }
 
+// ── 좌표표 ──────────────────────────────────────────────────────────────────
+/** 좌표 파일 이름 접미사. `<원본이름>_좌표.xlsx` */
+export const COORD_SUFFIX = '_좌표';
+
+/** 좌표표의 열. 추가 작업(다른 지도·GIS 도구)에 붙여 쓰기 좋게 이 넷만 담는다. */
+export const COORD_COLUMNS = ['이름', '주소', '위도', '경도'] as const;
+
+/** 좌표표 한 줄. 좌표를 못 받았으면 lat·lon이 null이다. */
+export interface CoordRecord {
+  name: string;
+  address: string;
+  lat: number | null;
+  lon: number | null;
+}
+
+/** 업로드 파일명에서 좌표 파일명을 만든다. */
+export function coordFileName(fileName: string): string {
+  return `${baseName(fileName)}${COORD_SUFFIX}.xlsx`;
+}
+
+/**
+ * 이름·주소·위도·경도 좌표표 xlsx를 만든다.
+ *
+ * 좌표를 못 받은 행도 빼지 않고 위도·경도를 비운 채 노란 배경으로 싣는다 —
+ * 빼면 명단에서 조용히 사라진다. 위도·경도는 숫자로 써서 엑셀에서 바로 계산할 수 있다.
+ */
+export async function buildCoordXlsx(nodes: readonly CoordRecord[]): Promise<Blob> {
+  const cellBase = {
+    alignVertical: 'center' as const,
+    borderColor: BORDER,
+    borderStyle: 'thin' as const,
+  };
+
+  const header: SheetRow = COORD_COLUMNS.map((name) => ({
+    ...cellBase,
+    value: name,
+    fontWeight: 'bold' as const,
+    backgroundColor: HEADER_BG,
+    textColor: HEADER_FG,
+    align: 'center' as const,
+    height: 22,
+  }));
+
+  const body: SheetRow[] = nodes.map((n) => {
+    const missing = n.lat == null || n.lon == null;
+    const row = { ...cellBase, ...(missing ? { backgroundColor: EXCLUDED_BG } : {}) };
+    const coord = (v: number | null) =>
+      v == null ? { ...row } : { ...row, type: Number, value: v, format: '0.0000000' };
+    return [
+      { ...row, value: n.name },
+      { ...row, value: n.address },
+      coord(n.lat),
+      coord(n.lon),
+    ];
+  });
+
+  const widths = [
+    { width: columnWidth('이름', nodes.map((n) => n.name)) },
+    { width: columnWidth('주소', nodes.map((n) => n.address)) },
+    { width: 14 },
+    { width: 14 },
+  ];
+
+  return writeXlsxFile(
+    [header, ...body],
+    { sheet: '좌표', columns: widths, stickyRowsCount: 1 },
+    { fontFamily: 'Malgun Gothic', fontSize: 11 },
+  ).toBlob();
+}
+
 // ── 내려받기 ────────────────────────────────────────────────────────────────
 /** Blob을 파일로 내려받는다. */
 export function downloadBlob(blob: Blob, filename: string): void {

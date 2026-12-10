@@ -16,6 +16,7 @@ import {
   sameClustering,
   seedsFromRows,
   verdictCounts,
+  verifiedAddress,
   withPicks,
 } from './helpers';
 import type { Cluster, Node, PrimaryGroup, Row, Verdict } from '../types';
@@ -364,5 +365,32 @@ describe('sameClustering — 값이 같으면 다시 쓰지 않는다(NEW-2)', (
 
   it('저장된 값이 비어 있으면 false — 첫 진입에서는 반드시 쓴다', () => {
     expect(sameClustering([], [], groups, clusters)).toBe(false);
+  });
+});
+
+describe('verifiedAddress', () => {
+  const base = {
+    id: 0,
+    rowIndex: 0,
+    name: '가나다',
+    address: '입력 주소',
+    lat: 35,
+    lon: 126,
+    kakaoAddr: '검색 주소',
+    reverseAddr: '역주소',
+  };
+
+  it('수정됨은 사용자가 고른 주소', () => {
+    expect(verifiedAddress({ ...base, verdict: '수정됨' })).toBe('입력 주소');
+  });
+
+  it('그 밖에는 찾은 위치의 주소, 없으면 검색 주소', () => {
+    expect(verifiedAddress({ ...base, verdict: '일치' })).toBe('역주소');
+    expect(verifiedAddress({ ...base, verdict: '요확인' })).toBe('역주소');
+    expect(verifiedAddress({ ...base, reverseAddr: '', verdict: '확인불가' })).toBe('검색 주소');
+  });
+
+  it('위치없음은 빈 문자열', () => {
+    expect(verifiedAddress({ ...base, lat: null, lon: null, verdict: '위치없음' })).toBe('');
   });
 });
